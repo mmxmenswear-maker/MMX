@@ -1029,6 +1029,11 @@ body.store-arabic{line-height:1.8}
 </div>
 <button class="w-full py-3.5 bg-white text-black font-display font-bold text-xs tracking-[0.22em] uppercase hover:bg-zinc-200 transition-colors" type="submit">SEND ORDER VIA WHATSAPP ↗</button>
 </form>
+<div class="hidden p-6 space-y-4 text-center" data-no-translate dir="rtl" id="order-done">
+<h4 class="ar-text font-bold text-base text-white"></h4>
+<p class="ar-text text-xs leading-6 text-zinc-300"></p>
+<a class="block w-full py-3.5 bg-white text-black font-bold text-xs" href="#" rel="noopener noreferrer" target="_blank">إرسال على واتساب ↗</a>
+</div>
 </div>
 </div>
 <!-- =========================================================
@@ -1789,6 +1794,8 @@ body.store-arabic{line-height:1.8}
       }
       toggleCartDrawer(false);
       activeDiscountRate = 0;
+      document.getElementById("checkout-form").classList.remove("hidden");
+      document.getElementById("order-done").classList.add("hidden");
       updateCheckoutTotals();
 
       const opts = [
@@ -1818,8 +1825,38 @@ body.store-arabic{line-height:1.8}
       m.classList.remove("flex");
     }
 
-    function submitOrder(e) {
+    // Saves the order in the database. Prices and shipping are recalculated there.
+    async function saveOrder(order) {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 12000);
+      try {
+        const res = await fetch(SB_URL + "/rest/v1/rpc/mmx_place_order", {
+          method: "POST", signal: ctrl.signal,
+          headers: { apikey: SB_KEY, "Content-Type": "application/json" },
+          body: JSON.stringify(order)
+        });
+        const data = await res.json();
+        if (res.ok) return data;
+        const err = new Error(data.message || res.status);
+        err.forCustomer = data.code === "P0001"; // a message raised on purpose, e.g. out of stock
+        throw err;
+      } finally { clearTimeout(timer); }
+    }
+
+    // A button the customer taps: browsers block WhatsApp windows opened after a network wait.
+    function showOrderDone(title, note, url) {
+      document.getElementById("checkout-form").classList.add("hidden");
+      const box = document.getElementById("order-done");
+      box.querySelector("h4").textContent = title;
+      box.querySelector("p").textContent = note;
+      box.querySelector("a").href = url;
+      box.classList.remove("hidden");
+    }
+
+    let sendingOrder = false;
+    async function submitOrder(e) {
       e.preventDefault();
+      if (sendingOrder) return;
       if (!cart.length) {
         showToast("Your bag is empty");
         return;
@@ -1840,7 +1877,7 @@ body.store-arabic{line-height:1.8}
         return sum + (Number(product?.price ?? item.price) * Number(item.qty || 0));
       }, 0);
       const total = Math.round(subtotal * (1 - (Number(activeDiscountRate) || 0)));
-      const orderId = "MMX-" + Date.now().toString().slice(-7);
+      let orderId = "MMX-" + Date.now().toString().slice(-7);
       const itemLines = cart.map((item) => {
         const product = db.products.find(p => p.id === item.id);
         const title = product?.arName || product?.name || item.name || "منتج";
@@ -1854,9 +1891,25 @@ body.store-arabic{line-height:1.8}
       if (method === "instapay") paymentNote = "سأحوّل عبر InstaPay وأرسل إثبات التحويل في هذه المحادثة. برجاء مراجعة التحويل قبل تأكيد الطلب.";
       if (method === "wallet") paymentNote = "سأحوّل عبر المحفظة الإلكترونية وأرسل إثبات التحويل في هذه المحادثة. برجاء مراجعة التحويل قبل تأكيد الطلب.";
 
+      let saved = null;
+      if (remoteProducts) {
+        const button = document.querySelector('#checkout-form button[type="submit"]');
+        sendingOrder = true; button.disabled = true;
+        try {
+          saved = await saveOrder({
+            p_name: name, p_phone: phone, p_governorate: city, p_address: address, p_payment: method,
+            p_items: cart.map(i => ({ product_id: i.id, size: i.size, qty: i.qty }))
+          });
+          orderId = saved.order_number;
+        } catch (err) {
+          if (err.forCustomer) { showToast(err.message); return; }
+          console.warn("MMX order:", err.message); // WhatsApp still receives the order
+        } finally { sendingOrder = false; button.disabled = false; }
+      }
+
       const message = [
         "طلب جديد من متجر MMX",
-        `رقم مرجعي مبدئي: ${orderId}`,
+        saved ? `رقم الطلب: ${orderId}` : `رقم مرجعي مبدئي: ${orderId}`,
         `الاسم: ${name}`,
         `رقم الهاتف: ${phone}`,
         `المحافظة: ${city}`,
@@ -1866,11 +1919,23 @@ body.store-arabic{line-height:1.8}
         itemLines,
         `إجمالي المنتجات بعد الخصم (غير شامل الشحن): ${formatEGP(total)}`,
         `ملاحظة الدفع: ${paymentNote}`,
-        ...(shippingQuote(subtotal) === null ? [] : [`الشحن: ${formatEGP(shippingQuote(subtotal))}`, `الإجمالي شامل الشحن: ${formatEGP(total + shippingQuote(subtotal))}`]),
+        ...(saved ? (saved.shipping_known ? [`الشحن: ${formatEGP(saved.shipping_fee)}`, `الإجمالي شامل الشحن: ${formatEGP(saved.total)}`] : [])
+          : shippingQuote(subtotal) === null ? [] : [`الشحن: ${formatEGP(shippingQuote(subtotal))}`, `الإجمالي شامل الشحن: ${formatEGP(total + shippingQuote(subtotal))}`]),
         "برجاء تأكيد توافر المنتجات وتكلفة الشحن والإجمالي النهائي شامل الشحن قبل اعتماد الطلب."
       ].join("\n");
 
       const whatsappUrl = `https://wa.me/${MMX_CONTACT.whatsapp}?text=${encodeURIComponent(message)}`;
+      if (saved) {
+        cart = [];
+        persistCart();
+        updateCartUI();
+        showOrderDone(`تم تسجيل طلبك ${orderId}`, "ابعت تفاصيل الطلب على واتساب علشان نأكده معاك.", whatsappUrl);
+        return;
+      }
+      if (remoteProducts) {
+        showOrderDone("كمّل طلبك على واتساب", "معرفناش نسجل الطلب تلقائيًا، فابعته لنا على واتساب.", whatsappUrl);
+        return;
+      }
       closeCheckoutModal();
       showToast("Continue in WhatsApp to send your order");
       const waAnchor = document.createElement("a");
